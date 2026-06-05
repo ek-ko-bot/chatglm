@@ -1,0 +1,15 @@
+{
+    "network": {
+        "bind_address": "0.0.0.0",
+        "listen_port": 1234
+    },
+    "iflytek": {
+        "app_id": "bc1c14d3",
+        "api_key": "905051138c8190845c3e15d458ba6dcd",
+        "api_secret": "ZTYyN2E3M2Q1ZmViMTFjMTBmMjQ5Njdl"
+    },
+    "deepseek": {
+        "api_key": "sk-545bce56a17c496e87f34ba02d22d43e",
+        "model": "deepseek-chat"
+    }
+}

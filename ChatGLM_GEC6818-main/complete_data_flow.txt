@@ -1,0 +1,1684 @@
+═══════════════════════════════════════════════════════════════════════════
+  SmartVoice 完整数据流：一次"语音输入 → AI回答"的逐行代码追踪
+═══════════════════════════════════════════════════════════════════════════
+
+目录
+  阶段一   : 录音 — AudioRecorder::startRecording()
+  阶段二   : 语音请求发送 — MainWindow → NetworkClient
+  阶段三   : 网络传输 — TCP 帧到达服务端
+  阶段四   : 服务端帧解析 — ClientHandler::onReadyRead()
+  阶段五   : 语音识别 — SpeechRecognizer 完整流程
+  阶段六   : 服务端回包 — VoiceResponse
+  阶段七   : 客户端接收 — 识别文字显示
+  阶段八   : 语义理解请求 — MainWindow → DeepSeek
+  阶段九   : 服务端处理 ChatRequest — ClientHandler
+  阶段十   : DeepSeek API 调用 — HTTP 请求构造与响应解析
+  阶段十一 : 服务端回包 — ChatResponse
+  阶段十二 : 客户端接收 — AI 回答显示 + 持久化
+  附录     : 完整线程切换汇总 / 数据格式转换汇总
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段一：录音
+  AudioRecorder::startRecording()
+  文件: client/audio/AudioRecorder.cpp 行 20-49
+  线程: 主线程 → 子进程
+═══════════════════════════════════════════════════════════════════════════
+
+【触发】MainWindow.cpp:212 — 用户点击"语音输入"按钮
+─────────────────────────────────────────────────────────────────────────
+m_recorder->startRecording();
+
+  m_recorder          : AudioRecorder* 指针，由 main.cpp:30 创建，
+                        栈对象，主线程亲和。
+  startRecording()    : 声明为 public slot (AudioRecorder.h:19)，
+                        可被信号直接触发，也可像这里直接调用。
+                        DirectConnection，不跨线程。
+
+─────────────────────────────────────────────────────────────────────────
+AudioRecorder.cpp:20-25 — startRecording 函数签名与防重入
+─────────────────────────────────────────────────────────────────────────
+void AudioRecorder::startRecording()          // 返回 void，异步
+{
+    if (m_process && m_process->state() != QProcess::NotRunning) {
+
+      m_process          : QProcess* 指针，初始值 nullptr (AudioRecorder.h:29)。
+                           延迟创建，首次调用 startRecording() 时才 new。
+      m_process->state() : QProcess::state() 返回 QProcess::ProcessState 枚举：
+                             NotRunning (0) — 进程未运行
+                             Starting   (1) — 进程正在启动（fork 之后，exec 之前）
+                             Running    (2) — 进程正在运行
+      条件判断: 如果 m_process 非空 且 状态不是 NotRunning，
+                说明上一次录音还在进行，直接报错返回。
+
+        emit recordingError("Already recording");  // 发射错误信号，通知 MainWindow
+        return;                                    // 函数结束，不启动重复录音
+    }
+
+┌─ 设计要点 ───────────────────────────────────────────────────────────┐
+│ 防重入保护。用户快速双击"语音输入"时，第二次调用会被拦截。            │
+│ 信号 recordingError 被 MainWindow.cpp:160 连接。                       │
+└──────────────────────────────────────────────────────────────────────┘
+
+─────────────────────────────────────────────────────────────────────────
+AudioRecorder.cpp:27-28 — 生成临时文件路径
+─────────────────────────────────────────────────────────────────────────
+m_filePath = "/tmp/voice_input_" +
+    QString::number(QDateTime::currentMSecsSinceEpoch()) + ".wav";
+
+  m_filePath          : QString 成员，存储录音文件路径。
+  QDateTime           : Qt 日期时间类。
+  currentMSecsSinceEpoch() : 静态方法，返回 qint64，
+                        自 1970-01-01 00:00:00 UTC 以来的毫秒数。
+  QString::number()   : 将数字转为 QString。
+  结果示例: "/tmp/voice_input_1711929600123.wav"
+  毫秒级时间戳保证: 同一秒内多次调用也不重名，
+                    多客户端同时运行也不冲突——
+                    每个客户端在各自机器上时间戳可能相同但文件在不同机器上。
+
+─────────────────────────────────────────────────────────────────────────
+AudioRecorder.cpp:30-35 — 延迟创建 QProcess
+─────────────────────────────────────────────────────────────────────────
+if (!m_process) {
+    m_process = new QProcess(this);
+
+      new QProcess(this) : 创建子进程管理对象。
+        this : 作为 parent，AudioRecorder 析构时 QProcess 自动 delete。
+               这是 Qt 对象树机制。
+    }
+    connect(m_process,
+            QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, &AudioRecorder::onProcessFinished);
+
+      connect()             : Qt 信号槽连接函数，5 个参数版本：
+        参数1 sender        : m_process，信号发射者。
+        参数2 signal        : QProcess::finished 信号。
+                               QProcess::finished 有两个重载版本：
+                                 - finished(int exitCode)                    (Qt 5.6+)
+                                 - finished(int exitCode, QProcess::ExitStatus) (旧版)
+                               QOverload<int, QProcess::ExitStatus>::of(...)
+                               是编译期函数指针消歧义模板，明确要连接
+                               带两个参数的那个版本。
+        参数3 receiver      : this，即 AudioRecorder。
+        参数4 slot          : AudioRecorder::onProcessFinished。
+        参数5 connectionType: 默认 Qt::AutoConnection。
+                               由于 sender 和 receiver 都在主线程，
+                               实际走 Qt::DirectConnection（直接调用）。
+}
+
+┌─ 设计要点 ───────────────────────────────────────────────────────────┐
+│ 延迟创建模式 (Lazy Initialization)：                                   │
+│   构造函数里 m_process = nullptr，第一次录音时才 new。                 │
+│   好处：不录音就不分配资源，启动更快。                                  │
+│                                                                       │
+│ QOverload 消歧义：                                                     │
+│   重载函数的地址有歧义（编译器不知道你要哪个），                         │
+│   QOverload<参数类型列表>::of() 返回明确的函数指针。                  │
+└──────────────────────────────────────────────────────────────────────┘
+
+─────────────────────────────────────────────────────────────────────────
+AudioRecorder.cpp:37-45 — 构造 arecord 命令行参数
+─────────────────────────────────────────────────────────────────────────
+int durationSec = (m_durationMs + 999) / 1000;
+
+  m_durationMs         : int 成员，录音时长（毫秒）。
+                         默认 3000 (AudioRecorder.h:31)。
+                         main.cpp:32 设置为 ConfigManager 的值 5000。
+  (x + 999) / 1000     : 整数除法向上取整技巧。
+                         5000 → 5秒, 5001 → 5秒, 5999 → 5秒, 6000 → 6秒。
+                         避免向 arecord 传 -d 0 导致不录音。
+
+QStringList args;
+args << "-d" << QString::number(durationSec)
+     << "-r" << QString::number(m_sampleRate)
+     << "-c" << "1"
+     << "-f" << "S16_LE"
+     << "-t" << "wav"
+     << m_filePath;
+
+  QStringList          : Qt 字符串列表容器，类似 std::vector<QString>.
+  <<                   : QStringList::operator<<，追加元素到末尾。
+  等价命令行:
+  arecord -d 5 -r 16000 -c 1 -f S16_LE -t wav /tmp/voice_input_xxx.wav
+    -d 5    : --duration，录音 5 秒后自动停止。
+    -r 16000: --rate，采样率 16kHz（每秒采样 16000 次）。
+    -c 1    : --channels，单声道（1 表示单声道，2 表示立体声）。
+    -f S16_LE: --format=S16_LE，Signed 16-bit Little Endian。
+              S16  = 有符号 16 位整数（取值范围 -32768 ~ +32767）。
+              LE   = Little Endian（小端字节序）。
+              与讯飞 ASR 要求的 audio/L16 格式完全匹配。
+    -t wav  : --file-type=wav，输出文件为 WAV 容器格式。
+              arecord 会自动写入 44 字节 WAV 文件头。
+    /tmp/...: 输出文件路径。
+
+─────────────────────────────────────────────────────────────────────────
+AudioRecorder.cpp:47-49 — 启动子进程
+─────────────────────────────────────────────────────────────────────────
+qDebug() << "Starting recording:" << args;
+
+  qDebug()             : Qt 调试输出流，Debug 构建时打印到 stderr。
+                         Release 构建时被预处理器移除。
+
+m_process->start("arecord", args);
+
+  QProcess::start()    : 启动外部程序，异步非阻塞，立即返回。
+    参数1 program      : QString，可执行文件名 "arecord"。
+                          Linux 下从 $PATH 环境变量查找。
+    参数2 arguments    : QStringList，命令行参数列表。
+  内部流程:
+    fork() 创建子进程 → 子进程 exec("arecord", args)
+    → QProcess 对象返回，主线程继续执行。
+  子进程:
+    独占麦克风设备 (/dev/snd/pcmC0D0c)，录音期间主程序不阻塞。
+    录音完成后子进程自动退出，QProcess 发射 finished 信号。
+
+  函数返回 → startRecording() 结束，控制权交回 MainWindow。
+  arecord 在子进程中运行，主线程事件循环继续处理 GUI 事件。
+
+─────────────────────────────────────────────────────────────────────────
+录音期间的状态
+─────────────────────────────────────────────────────────────────────────
+主线程:
+  QApplication::exec() 事件循环正常运转:
+    - 用户可以移动窗口、点击其他按钮
+    - m_recordingInProgress = true (MainWindow.cpp:210)
+    - 再次点击"语音输入"被 onVoiceInputClicked 拦截
+    - questionLabel 显示 "正在进行语音识别……"
+    - 没有 spinlock，没有 sleep，纯事件驱动。
+
+子进程:
+  arecord 打开 ALSA 设备，从麦克风持续读取 PCM 数据，
+  写入 /tmp/voice_input_xxx.wav。
+  5 秒后 arecord 自动退出（-d 5 参数）。
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段二：录音完成 → MainWindow 打包发送 VoiceRequest
+  AudioRecorder::onProcessFinished() → MainWindow::onRecordingFinished()
+  文件: client/audio/AudioRecorder.cpp 51-70
+        client/ui/MainWindow.cpp 215-227
+  线程: 主线程
+═══════════════════════════════════════════════════════════════════════════
+
+【触发】子进程 arecord 退出 → Qt 捕获 SIGCHLD → QProcess 发射 finished
+─────────────────────────────────────────────────────────────────────────
+AudioRecorder.cpp:51-56 — onProcessFinished 入口
+─────────────────────────────────────────────────────────────────────────
+void AudioRecorder::onProcessFinished(int exitCode)
+
+  onProcessFinished    : private slot (AudioRecorder.h:26)。
+  int exitCode         : 子进程退出码。约定: 0 = 正常, 非0 = 异常。
+                         arecord 正常退出返回 0。
+                         arecord 找不到麦克风返回 1。
+                         arecord 参数错误返回 1。
+
+{
+    if (exitCode != 0) {
+        emit recordingError("arecord exited with code "
+                             + QString::number(exitCode));
+
+          emit              : Qt 宏，实际展开为空，标记作用是
+                              让人一眼看出这是"发射信号"。
+          recordingError()  : 信号声明在 AudioRecorder.h:23。
+                              参数 const QString& errorMessage。
+                              连接在 MainWindow.cpp:160。
+          QString::number() : int → QString 转换。
+
+        return;  // 失败路径结束，不读文件
+    }
+
+─────────────────────────────────────────────────────────────────────────
+AudioRecorder.cpp:58-66 — 读取 WAV 文件
+─────────────────────────────────────────────────────────────────────────
+QFile file(m_filePath);
+
+  QFile file(path)     : 创建 QFile 栈对象，绑定路径
+                         (m_filePath = "/tmp/voice_input_1711929600123.wav")。
+
+if (!file.open(QIODevice::ReadOnly)) {
+    emit recordingError("Cannot open recorded file");
+    return;
+}
+
+  file.open()          : 打开文件，参数 QIODevice::ReadOnly 只读模式。
+                         返回 bool，失败原因可能是:
+                         - 文件被其他进程删除了
+                         - /tmp 分区满了导致文件为空
+                         - 权限问题
+
+QByteArray wavData = file.readAll();
+
+  file.readAll()       : 读文件的全部字节，返回 QByteArray。
+                         典型大小: 16000 × 2 × 1 × 5 = 160000 字节 ≈ 160KB。
+                         一次性全部读入内存，对于这个大小完全可以。
+
+file.close();
+
+  file.close()         : 关闭文件描述符，释放内核资源。
+
+file.remove();
+
+  file.remove()        : QFile 的静态方法风格——删除文件。
+                         等价于 unlink(m_filePath)。
+                         录音完成后不保留临时文件，/tmp 保持干净。
+
+                        ★ 注意：QFile 同时充当文件读写工具和文件操作工具。
+                        这是 Qt 的设计选择——QFile 继承自 QFileDevice，
+                        remove() 是 QFile 的静态方法。
+
+qDebug() << "Recording finished, size:" << wavData.size() << "bytes";
+
+  wavData.size()       : QByteArray::size() 返回 int，字节数。
+
+emit recordingFinished(wavData);
+
+  recordingFinished()  : 信号声明在 AudioRecorder.h:22。
+                         参数 const QByteArray& wavData。
+                         携带完整 WAV 文件字节 (包含 44 字节文件头)。
+                         连接在 MainWindow.cpp:158。
+                         Qt::DirectConnection（同线程直接调用）。
+
+─────────────────────────────────────────────────────────────────────────
+MainWindow.cpp:215-227 — onRecordingFinished slot
+─────────────────────────────────────────────────────────────────────────
+void MainWindow::onRecordingFinished(const QByteArray& wavData)
+
+  onRecordingFinished  : private slot (MainWindow.h:34)。
+  const QByteArray& wavData : 只读引用，避免拷贝 160KB。
+
+{
+    m_recordingInProgress = false;
+
+      m_recordingInProgress : bool 成员 (MainWindow.h:72)，初始值 false。
+                              设为 false 允许下次录音。
+
+    Protocol::VoiceRequestMessage msg;
+    msg.type      = Protocol::MessageType::VoiceRequest;
+    msg.requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    msg.audioData = wavData;
+
+      VoiceRequestMessage        : 结构体，定义在 common/MessageTypes.h:24。
+      MessageType::VoiceRequest  : enum class 值 0x01 (MessageTypes.h:11)。
+      QUuid::createUuid()       : 静态方法，生成 UUID v4。
+                                   返回 QUuid 对象。
+      toString(WithoutBraces)   : 转为字符串，不加花括号。
+                                   结果示例: "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                                   每消息唯一，可追踪请求-响应对应关系。
+      audioData = wavData       : QByteArray 赋值，内部引用计数（隐式共享），
+                                   不会深拷贝 160KB 数据。
+
+    QJsonObject json = Protocol::serialize(msg);
+
+      Protocol::serialize()     : 定义在 common/Protocol.cpp:31。
+                                   参数 const Message& msg (基类引用)。
+                                   内部 static_cast 到子类，
+                                   audioData 做 toBase64() 编码，
+                                   返回 QJsonObject:
+                                   {
+                                     "type": "VoiceRequest",
+                                     "request_id": "a1b2c3d4-...",
+                                     "audio_data": "UklGRi...",    ← Base64 文本
+                                     "audio_format": "wav",
+                                     "sample_rate": 16000,
+                                     "channels": 1,
+                                     "bit_depth": 16
+                                   }
+
+    QMetaObject::invokeMethod(m_networkClient, "sendJsonMessage",
+        Qt::QueuedConnection, Q_ARG(QJsonObject, json));
+
+      ★ 这是整个客户端最关键的一行——线程边界 ★
+
+      QMetaObject::invokeMethod() : Qt 的跨线程方法调用机制。
+        参数1 target      : m_networkClient (NetworkClient*)。
+                             此对象的线程亲和性是 networkThread
+                             (main.cpp:37 moveToThread 后的效果)。
+        参数2 method      : "sendJsonMessage"，被调用的函数名（字符串）。
+                            由于 Qt MOC 的元对象系统，可通过函数名字符串查找。
+        参数3 connType    : Qt::QueuedConnection (枚举值)。
+                            将调用包装为一个 QMetaCallEvent，
+                            放入 target 线程的事件队列，
+                            等 target 线程的事件循环取出执行。
+                            调用方立即返回，不等待执行结果。
+        参数4 args...     : Q_ARG(QJsonObject, json)。
+                            Q_ARG 是 Qt 宏，包装参数类型和值，
+                            用于跨线程安全传递（内部用 QVariant 序列化）。
+}
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段三：网络线程处理 — NetworkClient 编码并发送
+  NetworkClient::sendJsonMessage()
+  文件: client/network/NetworkClient.cpp 46-59
+  线程: networkThread (独立 QThread)
+═══════════════════════════════════════════════════════════════════════════
+
+【触发】networkThread 事件循环从队列取出 QMetaCallEvent
+─────────────────────────────────────────────────────────────────────────
+NetworkClient.cpp:46-49 — 确保 socket 存在并序列化
+─────────────────────────────────────────────────────────────────────────
+void NetworkClient::sendJsonMessage(const QJsonObject& message)
+
+  sendJsonMessage      : public slot (NetworkClient.h:17)。
+                         在 networkThread 的事件循环中执行。
+
+{
+    ensureSocket();
+
+      ensureSocket()    : private 方法 (NetworkClient.cpp:18-31)。
+                         检查 m_socket 是否为 nullptr:
+                           if (!m_socket) {
+                               m_socket = new QTcpSocket(this);  // 延迟创建
+                               connect(m_socket, &QTcpSocket::connected, ...);
+                               connect(m_socket, &QTcpSocket::disconnected, ...);
+                               connect(m_socket, &QTcpSocket::readyRead, ...);
+                               connect(m_socket, &QTcpSocket::errorOccurred, ...);
+                           }
+                        首次调用时创建 QTcpSocket 并连接 4 条内部信号。
+                        后续调用直接跳过（已存在）。
+
+                          ★ QTcpSocket 的 parent 是 this (NetworkClient)，
+                          而 NetworkClient 的线程亲和性是 networkThread，
+                          所以 socket 也自动属于 networkThread——
+                          socket 的 I/O 事件都在此线程处理。
+
+    QByteArray payload = QJsonDocument(message).toJson(QJsonDocument::Compact);
+
+      QJsonDocument(message) : 构造 QJsonDocument，将 QJsonObject 包装为文档。
+      toJson()               : 序列化为 UTF-8 字节流。
+      QJsonDocument::Compact : 枚举值，紧凑格式。
+                              无缩进、无换行、无双空格。
+                              示例: {"type":"VoiceRequest","request_id":"a1b2...","audio_data":...
+                              大小比 Indented 格式小约 15-20%。
+
+─────────────────────────────────────────────────────────────────────────
+NetworkClient.cpp:51-55 — 帧编码
+─────────────────────────────────────────────────────────────────────────
+QByteArray frame;
+QDataStream stream(&frame, QIODevice::WriteOnly);
+
+  QDataStream           : Qt 的二进制序列化流类。
+  stream(&frame, WriteOnly) : 构造输出流，写入目标为 frame 字节数组。
+                              WriteOnly 表示只能写入。
+
+stream.setByteOrder(QDataStream::BigEndian);
+
+  setByteOrder()        : 设置字节序。
+  BigEndian             : 大端序（网络字节序）。
+                         GEC6818 ARM 板是小端（Little Endian），
+                         x86 PC 也是小端，显式设为大端保证跨平台一致。
+                         等价于 htonl() 的效果，但由 QDataStream 自动处理。
+
+stream << static_cast<quint32>(payload.size());
+
+  stream <<              : QDataStream::operator<<，写入操作符。
+  payload.size()         : QByteArray::size()，返回 int（字节数）。
+  static_cast<quint32>() : int → quint32(32位无符号整数) 窄化转换。
+                           因为 int 可能在不同平台是不同宽度，
+                           显式转为 quint32 保证帧头固定为 4 字节。
+  效果: 向 frame 头部写入 4 字节大端序无符号整数，
+        值是 JSON 消息体的字节数。
+
+frame.append(payload);
+
+  frame.append()        : QByteArray::append()，追加字节。
+  结果: frame = [0x00,0x00,0x00,0xD6,  ← 4字节长度(214)
+                 0x7B,0x22,0x74,... ]    ← JSON 字节
+
+  帧格式:
+  ┌─────────────────┬──────────────────────────┐
+  │ 4字节大端长度    │ UTF-8 JSON (Compact)      │
+  │ quint32 BigEndian│ QByteArray               │
+  └─────────────────┴──────────────────────────┘
+
+─────────────────────────────────────────────────────────────────────────
+NetworkClient.cpp:57-58 — 写入 TCP 并刷新
+─────────────────────────────────────────────────────────────────────────
+m_socket->write(frame);
+
+  QTcpSocket::write()  : 写入 TCP 发送缓冲区，立即返回（非阻塞）。
+                         内部调用 Linux send() 系统调用。
+                         如果发送缓冲区满了（接收方太慢），
+                         Qt 内部排队，等缓冲区可写时再发。
+
+m_socket->flush();
+
+  QTcpSocket::flush()  : 强制刷新，尽可能立即把缓冲区数据交给 TCP 协议栈。
+                         抵消 Nagle 算法的延迟——
+                         Nagle 算法会等到数据量达到 MSS 或收到 ACK 后才发，
+                        对小消息延迟显著。
+                        这里每条消息都要尽快发送，不需要等合并。
+
+}  // 函数返回，帧已在 TCP 协议栈中，开始物理传输
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段四：服务端接收 — ClientHandler 帧解析与请求路由
+  文件: server/network/ClientHandler.cpp 54-95
+  线程: 服务端主线程
+═══════════════════════════════════════════════════════════════════════════
+
+【触发】TCP 数据包到达 → QTcpSocket::readyRead() 信号
+─────────────────────────────────────────────────────────────────────────
+ClientHandler.cpp:54-67 — onReadyRead 帧解析（与 NetworkClient 对称）
+─────────────────────────────────────────────────────────────────────────
+void ClientHandler::onReadyRead()
+
+  onReadyRead         : private slot (ClientHandler.h:28)。
+                        连接在 setSocketDescriptor (ClientHandler.cpp:46)。
+
+{
+    m_readBuffer.append(m_socket->readAll());
+
+      m_readBuffer       : QByteArray 成员 (ClientHandler.h:40)，
+                           累积缓冲区，解决 TCP 粘包问题。
+      m_socket->readAll(): 读 socket 接收缓冲区中的全部数据，
+                           返回 QByteArray。
+                           一次 readAll() 可能读到:
+                           - 不到一帧（半包），等下次信号再读
+                           - 正好一帧
+                           - 超过一帧（多帧粘在一起），while 循环处理
+
+    while (true) {                               // 循环处理多帧
+
+        if (!m_lengthRead) {                     // 状态：等待长度前缀
+
+            if (static_cast<quint32>(m_readBuffer.size()) < sizeof(quint32))
+                return;                           // 数据不够 4 字节，等下次信号
+
+              sizeof(quint32) : 编译时常量 4（32位无符号整数占 4 字节）。
+                               static_cast 确保类型一致比较。
+
+            QDataStream stream(m_readBuffer.left(sizeof(quint32)));
+            stream.setByteOrder(QDataStream::BigEndian);
+            stream >> m_expectedLength;
+              stream >>         : QDataStream::operator>>，读取操作符。
+                                  从流中读出 4 字节，按大端序解析为 quint32，
+                                  存入 m_expectedLength。
+              m_expectedLength  : quint32 成员，表示本条 JSON 消息体的字节数。
+
+            m_readBuffer.remove(0, sizeof(quint32));
+              QByteArray::remove(pos, len) : 从 pos 位置删除 len 字节。
+                              删除已消费的 4 字节长度前缀。
+
+            m_lengthRead = true;                 // 状态切换：进入等待消息体
+        }
+
+        if (static_cast<quint32>(m_readBuffer.size()) < m_expectedLength)
+            return;                              // 消息体不够长，等下次信号
+
+        QByteArray payload = m_readBuffer.left(m_expectedLength);
+        m_readBuffer.remove(0, m_expectedLength);
+        m_lengthRead = false;                    // 状态重置：下一帧的长度前缀
+
+          left(n)              : 取前 n 字节，不修改原数组。
+          remove(0, n)         : 从头部删除 n 字节，已消费。
+          m_lengthRead = false : 重置状态机，准备读下一帧的长度前缀。
+
+─────────────────────────────────────────────────────────────────────────
+ClientHandler.cpp:77-93 — JSON 解析与消息路由
+─────────────────────────────────────────────────────────────────────────
+QJsonParseError err;
+QJsonDocument doc = QJsonDocument::fromJson(payload, &err);
+
+  QJsonParseError err  : 错误信息输出参数（非异常机制）。
+  QJsonDocument::fromJson() : 静态方法，将 UTF-8 字节流解析为 JSON 文档。
+    参数2 &err         : 输出参数，解析失败时 err.errorString() 返回原因。
+                         比如 "illegal value"、"unexpected end of data"。
+  doc.isObject()       : 检查顶层 JSON 是否为对象（{}）。
+
+if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+    qWarning() << "Malformed JSON from client";
+    continue;                                    // ★ 关键：continue 而非 return
+}
+
+  continue             : 丢弃本条坏帧，继续 while 循环处理后续帧。
+                        不因一条坏帧断开连接。
+                        （如果恶意客户端持续发坏帧，这里会无限循环——
+                         生产环境通常加最大循环次数限制。）
+
+QJsonObject obj = doc.object();
+
+  doc.object()         : 返回 QJsonObject，顶层 {} 的内容。
+
+QString type = obj["type"].toString();
+
+  obj["type"]          : QJsonObject::operator[]，取 "type" 字段。
+  toString()           : QJsonValue::toString()，转为 QString。
+                         无参版本——字段不存在时返回空字符串 ""。
+
+if (type == "VoiceRequest") {
+    handleVoiceRequest(obj);                     // → 阶段五 语音识别
+} else if (type == "ChatRequest") {
+    handleChatRequest(obj);                      // → 阶段九 AI 问答
+} else {
+    qWarning() << "Unknown request type:" << type;
+    // 未知类型丢弃，continue 继续下一帧
+}
+
+    }  // while(true) 结束
+}  // onReadyRead 结束
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段五：语音识别 — SpeechRecognizer 完整 WebSocket 流程
+  文件: server/asr/SpeechRecognizer.cpp
+  线程: 服务端主线程（但 WebSocket 回调也在同一线程）
+═══════════════════════════════════════════════════════════════════════════
+
+─────────────────────────────────────────────────────────────────────────
+ClientHandler.cpp:103-148 — handleVoiceRequest (QEventLoop 同步等待)
+─────────────────────────────────────────────────────────────────────────
+void ClientHandler::handleVoiceRequest(const QJsonObject& msg)
+{
+    auto req = Protocol::deserialize(msg);
+
+      Protocol::deserialize() : 定义在 common/Protocol.cpp:81。
+        参数 QJsonObject      : 从 onReadyRead 解析出的 JSON。
+        返回值 unique_ptr<Message> : 智能指针，管理堆上分配的消息对象。
+        内部流程:
+          读 "type" 字段 → 匹配到 "VoiceRequest" →
+          std::make_unique<VoiceRequestMessage>()
+          → 填充所有字段，audioData 从 Base64 解码回原始 WAV 字节。
+
+    auto* voiceReq = dynamic_cast<Protocol::VoiceRequestMessage*>(req.get());
+
+      req.get()            : unique_ptr::get()，返回裸指针但不转移所有权。
+      dynamic_cast<VoiceRequestMessage*> : 运行时类型转换。
+        成功返回 VoiceRequestMessage*，失败（类型不匹配）返回 nullptr。
+        这里用 dynamic_cast 而非 static_cast:
+        - deserialize 可能返回其他类型的 Message
+        - 如果客户端发错了消息类型，nullptr 检查能捕获
+
+    if (!voiceReq) {
+        qWarning() << "Invalid voice request";
+        return;
+    }
+
+    // ── 关键：QEventLoop 异步转同步 ──
+    QEventLoop loop;
+
+      QEventLoop           : 局部事件循环。继承自 QObject。
+                             构造时从当前线程的父事件循环"暂停"。
+                             调用 loop.exec() 时开始自己的事件循环，
+                             处理本线程的信号和事件，
+                             直到 loop.quit() 被调用才返回。
+                             ★ 这是一个嵌套事件循环 (nested event loop)。
+
+    QTimer timeout;
+    timeout.setSingleShot(true);
+
+      QTimer               : Qt 定时器类。
+      setSingleShot(true)  : 只触发一次，不重复。
+
+    QString text;                                // 存放识别结果
+    QString error;                               // 存放错误信息
+
+    connect(m_recognizer, &SpeechRecognizer::recognitionComplete,
+            &loop, [&](const QString& t) {
+        text = t;                                // 捕获识别文字
+        loop.quit();                             // 退出局部事件循环
+    });
+
+      SpeechRecognizer::recognitionComplete : 信号 (SpeechRecognizer.h:24)。
+        参数 const QString& t — 识别出的完整文字。
+      [&] : Lambda 按引用捕获所有局部变量 (text, error, loop)。
+            这是安全的——Lambda 生命周期在 loop.exec() 返回之前，
+            引用的局部变量都在栈上，不会悬空。
+
+    connect(m_recognizer, &SpeechRecognizer::recognitionError,
+            &loop, [&](const QString& e) {
+        error = e;                               // 捕获错误信息
+        loop.quit();                             // 退出局部事件循环
+    });
+
+    connect(&timeout, &QTimer::timeout,
+            &loop, [&]() {
+        error = "ASR request timeout";           // 超时错误
+        loop.quit();                             // 退出局部事件循环
+    });
+
+    timeout.start(15000);                        // 启动 15 秒超时
+    m_recognizer->recognize(voiceReq->audioData); // 发起异步语音识别
+    loop.exec();                                 // ★ 阻塞在此
+
+      ★ 关键 ★
+      loop.exec() 不是死等——它在当前线程启动嵌套事件循环：
+      - 继续处理 QTcpSocket 事件（服务端仍能收其他客户端数据? 不行！）
+      - 继续处理 QWebSocket 事件（SpeechRecognizer 的回复）
+      - 继续处理 QTimer 事件（超时检测）
+      - 直到任意一个 connect 的槽调用了 loop.quit()
+
+      ★ 局限 ★
+      因为这个 handler 在服务端主线程:
+      - 如果有第二个客户端同时发请求，它的数据会卡在 TCP 缓冲区，
+        直到 loop.exec() 返回，onReadyRead 才能被再次调用。
+      - 这是单客户端场景无问题的简化设计。
+      - 多客户端需要把 handler 丢进 QThreadPool。
+
+    // loop.exec() 返回后，继续执行
+    Protocol::VoiceResponseMessage resp;
+    resp.type      = Protocol::MessageType::VoiceResponse;
+    resp.requestId = msg["request_id"].toString();
+    resp.success   = error.isEmpty();            // 空字符串 = 成功
+    resp.recognizedText = text;
+    resp.errorMessage   = error.isEmpty() ? m_recognizer->lastError() : error;
+
+    sendJsonResponse(Protocol::serialize(resp));
+      → 阶段六
+}
+
+─────────────────────────────────────────────────────────────────────────
+SpeechRecognizer.cpp:43-73 — recognize() 异步入口
+─────────────────────────────────────────────────────────────────────────
+void SpeechRecognizer::recognize(const QByteArray& wavData)
+{
+    m_result.clear();                            // 清空上次识别结果
+    m_offset = 0;                                // 重置读取指针
+    m_lastError.clear();                         // 清空上次错误
+
+    m_pcmData = extractPcm(wavData);
+
+      extractPcm()       : 从 WAV 容器中提取原始 PCM 音频数据。
+                           SpeechRecognizer.cpp:201-212。
+        扫描 wavData 找 "data" 标记（ASCII 0x64617461）:
+          int idx = wavData.indexOf("data");      // 查找 "data" 字符串
+          int pcmOffset = idx + 8;                // 跳过 "data"(4B) + size(4B)
+          return wavData.mid(pcmOffset);          // 返回纯 PCM 数据
+
+      WAV 文件格式 (RIFF):
+        [0-3]   "RIFF"      文件头标记
+        [4-7]   文件总大小-8
+        [8-15]  "WAVEfmt " 格式标记
+        [16-39] 格式描述块 (PCM格式, 声道数, 采样率, 比特率等)
+        [40-43] "data"      数据块标记
+        [44-47] PCM数据大小 (字节)
+        [48-...] 纯PCM音频数据 ← 从这里开始
+
+      ★ 如果没找到 "data" 标记，假设输入已经是原始 PCM，直接返回。
+
+    if (m_pcmData.isEmpty()) {
+        finishWithError("Empty audio data after WAV parsing");
+        return;
+    }
+
+    QUrl url = buildAuthUrl();
+      buildAuthUrl()     : 构造带鉴权签名的 WebSocket URL。
+                           SpeechRecognizer.cpp:217-248。
+                           <讯飞私有协议，跳过详细分析>
+                          大致: HMAC-SHA256(apiSecret, signStr)
+                                → Base64 编码
+                                → 拼接到 wss://iat-api.xfyun.cn/v2/iat?authorization=...
+
+    // 每次请求新建 WebSocket（真正的 RAII）
+    if (m_webSocket) {
+        m_webSocket->deleteLater();              // 删除上次的 WebSocket
+    }
+    m_webSocket = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, this);
+
+      QWebSocket           : Qt WebSocket 客户端类。
+        this               : 作为 parent，SpeechRecognizer 析构时自动 delete。
+        QWebSocketProtocol::VersionLatest : 使用最新 WebSocket 协议版本。
+        QString()          : 空 origin——服务端不检查 Origin 头。
+
+    connect(m_webSocket, &QWebSocket::connected,
+            this, &SpeechRecognizer::onConnected);
+    connect(m_webSocket, &QWebSocket::textMessageReceived,
+            this, &SpeechRecognizer::onTextMessageReceived);
+    connect(m_webSocket, QOverload<QAbstractSocket::SocketError>::of(&QWebSocket::error),
+            this, [this]() { onError(); });
+
+      connected              : WebSocket 握手完成、连接建立时发射。
+      textMessageReceived    : 收到一个完整的文本帧时发射。
+                              参数 QString message — 讯飞返回的 JSON。
+      error                  : WebSocket 连接出错时发射。
+      QOverload              : error 信号有两个重载，需要消歧义。
+                              选择带 QAbstractSocket::SocketError 参数的版本。
+
+    m_webSocket->open(url);
+
+      QWebSocket::open(url) : 发起 WebSocket 连接，异步，立即返回。
+                              Qt 在后台完成 TCP 连接 + HTTP Upgrade 握手。
+
+    m_timeout.start(TIMEOUT_MS);
+
+      TIMEOUT_MS            : constexpr 10000 (SpeechRecognizer.h:56)。
+                              10 秒超时。
+                              如果 10 秒内没有收到任何回复，触发 error。
+
+}  // recognize() 返回，控制权交回 ClientHandler
+
+─────────────────────────────────────────────────────────────────────────
+SpeechRecognizer.cpp:78-84 — onConnected (WebSocket 握手完成)
+─────────────────────────────────────────────────────────────────────────
+void SpeechRecognizer::onConnected()
+{
+    qDebug() << "ASR WebSocket connected, pushing frames...";
+    sendFirstFrame();
+    sendNextChunk();
+}
+
+  握手成功后立即推送音频数据。不等服务端确认（讯飞协议支持这个行为）。
+
+─────────────────────────────────────────────────────────────────────────
+SpeechRecognizer.cpp:129-155 — sendFirstFrame (业务参数 + status=0)
+─────────────────────────────────────────────────────────────────────────
+void SpeechRecognizer::sendFirstFrame()
+{
+    QJsonObject common;
+    common["app_id"] = m_appId;                          // 讯飞控制台的应用 ID
+
+    QJsonObject business;
+    business["language"] = "zh_cn";                      // 语言：中文
+    business["domain"]   = "iat";                        // 领域：即时语音听写
+      iat = Instant Audio Transcription（即时语音转写），
+      区别于：
+        - iat  : 实时识别，边说边出结果（本项目使用）
+        - isr  : 一句话识别，先说再识别
+        - aits : 会议转写，多人对话
+    business["accent"]   = "mandarin";                   // 口音：普通话
+    business["vad_eos"]  = 10000;                        // 尾端点检测 10s
+      vad_eos = Voice Activity Detection End Of Speech。
+      麦克风静音超过此值(毫秒)后讯飞自动结束识别。
+      10000ms = 10秒停顿 → 自动切断，防止一直等待说话。
+    business["dwa"]      = "wpgs";                       // 动态修正
+      dwa = Dynamic Word-level Adjustment（动态词修正）。
+      wpgs = Word-level Partial Gradient Search——每识别新词时重新
+      评估整句最佳方案，逐步修正前面的识别错误。
+    business["ptt"]      = 0;                            // 标点：关闭
+      0 = 不自动加标点符号。
+      1 = 自动加标点（问号、句号、逗号等）。
+
+    QJsonObject data;
+    data["status"]   = 0;                                // ★ 首帧标记
+    data["format"]   = QString("audio/L16;rate=%1").arg(SAMPLE_RATE);
+      audio/L16;rate=16000 : 音频格式描述。
+      L16 = Linear 16-bit PCM（线性 16 位脉冲编码调制）。
+      16kHz 采样率 = 每秒取 16000 个采样点。
+      这是 ASR 的标准输入格式——太高浪费带宽，太低影响识别率。
+    data["encoding"] = "raw";                            // 无压缩原始数据
+    data["audio"]    = "";                               // 首帧不携带音频
+
+    QJsonObject frame;
+    frame["common"]   = common;
+    frame["business"] = business;
+    frame["data"]     = data;
+
+    m_webSocket->sendTextMessage(
+        QJsonDocument(frame).toJson(QJsonDocument::Compact));
+
+      sendTextMessage()  : WebSocket 发文本帧。
+                          JSON → UTF-8 字节流 → WebSocket 帧 → TCP 发送。
+}
+
+─────────────────────────────────────────────────────────────────────────
+SpeechRecognizer.cpp:157-179 — sendNextChunk (音频分块发送)
+─────────────────────────────────────────────────────────────────────────
+void SpeechRecognizer::sendNextChunk()
+{
+    // 循环发送所有剩余的音频数据块
+    while (m_offset < m_pcmData.size()) {
+
+        int len = qMin(CHUNK_SIZE, m_pcmData.size() - m_offset);
+
+          CHUNK_SIZE = 1280 = 16000 × 0.04 × 2 字节。
+          每块对应 40 毫秒的音频:
+          16000 (采样/秒) × 0.04 (秒) × 2 (字节/采样: 16bit) = 1280。
+          40ms 帧长是语音处理的标准选择——
+          够短保证实时性，够长保证识别质量。
+
+          qMin() : Qt 的取最小值函数，等价于 std::min()。
+          最后一块不足 40ms 时取实际剩余大小。
+
+        QByteArray chunk = m_pcmData.mid(m_offset, len);
+
+          QByteArray::mid(pos, len) : 取子数组（从 pos 开始，取 len 字节）。
+
+        m_offset += len;                             // 移动读取指针
+
+        QJsonObject data;
+        data["status"]   = 1;                        // ★ 中间帧标记
+        data["format"]   = "audio/L16;rate=16000";
+        data["encoding"] = "raw";
+        data["audio"]    = QString::fromLatin1(chunk.toBase64());
+
+          chunk.toBase64()       : PCM 二进制 → Base64 文本编码。
+          1280 字节 → ~1707 字符。
+          QString::fromLatin1()  : 把 Base64 文本转为 QString。
+          为什么要 Base64:
+            JSON 是文本协议，不能直接包含二进制字节。
+            Base64 把每 3 字节编码为 4 个可打印 ASCII 字符，
+            体积膨胀 ~33%，但可以在 JSON 中安全传输。
+
+        QJsonObject frame;
+        frame["data"] = data;                        // 中间帧没有 common/business
+
+        m_webSocket->sendTextMessage(
+            QJsonDocument(frame).toJson(QJsonDocument::Compact));
+    }
+
+    sendLastFrame();
+
+      ★ 所有音频块发完后立即发结束帧 ★
+}
+
+─────────────────────────────────────────────────────────────────────────
+SpeechRecognizer.cpp:181-196 — sendLastFrame (结束标记)
+─────────────────────────────────────────────────────────────────────────
+void SpeechRecognizer::sendLastFrame()
+{
+    QJsonObject data;
+    data["status"]   = 2;                            // ★ 结束帧标记
+    data["format"]   = "audio/L16;rate=16000";
+    data["encoding"] = "raw";
+    data["audio"]    = "";                            // 无音频数据
+
+    QJsonObject frame;
+    frame["data"] = data;
+
+    m_webSocket->sendTextMessage(
+        QJsonDocument(frame).toJson(QJsonDocument::Compact));
+
+    qDebug() << "ASR last frame sent, waiting for final result...";
+}
+
+  三帧发送回顾:
+    status=0 : 首帧  → 参数设置，无音频
+    status=1 : 中间帧 → 每一块音频数据
+    status=2 : 结束帧 → 告知云端"音频发完了，请给我最终结果"
+
+─────────────────────────────────────────────────────────────────────────
+SpeechRecognizer.cpp:86-119 — onTextMessageReceived (解析云端返回)
+─────────────────────────────────────────────────────────────────────────
+void SpeechRecognizer::onTextMessageReceived(const QString& message)
+{
+    m_timeout.start(TIMEOUT_MS);                     // ★ 每次收到消息重置超时
+
+      m_timeout.start()    : QTimer::start()，重新启动计时器。
+                             每次收到云端回复，重新给我 10 秒。
+                             防止长语音识别期间因网络慢导致超时。
+
+    QJsonObject obj = QJsonDocument::fromJson(message.toUtf8()).object();
+
+      message.toUtf8()     : QString → UTF-8 QByteArray（讯飞返回的就是 UTF-8）。
+      QJsonDocument::fromJson() : 解析 JSON 字符串。
+      .object()            : 取顶层对象。
+
+    int code = obj["code"].toInt(-1);
+      code : 讯飞 API 的返回码。0 = 成功，非 0 = 错误。
+             -1 是 fallback——如果 JSON 里没有 "code" 字段，返回 -1。
+
+    if (code != 0) {
+        finishWithError(obj["message"].toString("ASR API error"));
+        return;
+    }
+
+    // 累加识别结果 (result.ws[].cw[].w)
+    QJsonObject data   = obj["data"].toObject();
+    int         status = data["status"].toInt(-1);
+
+      status : 同发送端——0=首帧确认, 1=中间结果, 2=最终结果。
+              这里只需要关心 status==2 表示识别完成。
+
+    QJsonObject result = data["result"].toObject();
+    QJsonArray  ws     = result["ws"].toArray();
+
+      ws = Word Segments，词段数组。
+      讯飞返回的 JSON 结构:
+      {
+        "data": {
+          "status": 1,
+          "result": {
+            "ws": [
+              {"cw": [{"w": "你好"}]},
+              {"cw": [{"w": "世界"}]}
+            ]
+          }
+        }
+      }
+      即使 status=1（中间结果）也会返回部分识别文字。
+
+    // 逐词拼接到 m_result
+    for (const auto& wsv : ws) {
+        QJsonArray cw = wsv.toObject()["cw"].toArray();
+        for (const auto& cv : cw) {
+            m_result += cv.toObject()["w"].toString();
+        }
+    }
+
+      cw = Candidate Words，候选词列表。
+      每个 ws 元素可能有多个候选词（不同识别概率的 words），
+      这里取第一个（置信度最高的）。
+      "w" = word，识别出的单个词/字。
+      逐个追加到 m_result。
+
+    if (status == 2) {                               // 最终结果
+        qDebug() << "ASR final result:" << m_result;
+        m_webSocket->close();
+        m_timeout.stop();
+        emit recognitionComplete(m_result);
+    }
+}
+
+  ★ recognitionComplete 信号 → ClientHandler 中的 QEventLoop::quit()
+     (ClientHandler.cpp:121-124 连接)
+  ★ 识别完成，控制权交回 ClientHandler
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段六：服务端回包 — VoiceResponse 帧编码发送
+  ClientHandler::sendJsonResponse()
+  文件: server/network/ClientHandler.cpp 198-210
+  线程: 服务端主线程
+═══════════════════════════════════════════════════════════════════════════
+
+─────────────────────────────────────────────────────────────────────────
+ClientHandler.cpp:198-210 — sendJsonResponse
+─────────────────────────────────────────────────────────────────────────
+void ClientHandler::sendJsonResponse(const QJsonObject& msg)
+{
+    // 构造 VoiceResponseMessage 结构体已在 handleVoiceRequest 中完成
+    // Protocol::serialize(resp) 产出:
+    // {
+    //   "type": "VoiceResponse",
+    //   "request_id": "a1b2c3d4-...",
+    //   "success": true,
+    //   "recognized_text": "你好世界",
+    //   "error_message": ""
+    // }
+
+    QByteArray payload = QJsonDocument(msg).toJson(QJsonDocument::Compact);
+
+      Compact : 紧揍格式，最小化传输数据量。
+              服务端不需要让这个 JSON 好看，客户端会解析后展示。
+
+    QByteArray frame;
+    QDataStream stream(&frame, QIODevice::WriteOnly);
+    stream.setByteOrder(QDataStream::BigEndian);
+    stream << static_cast<quint32>(payload.size());
+    frame.append(payload);
+
+      ★ 与客户端 NetworkClient::sendJsonMessage 中完全相同的帧编码逻辑 ★
+
+    m_socket->write(frame);
+    m_socket->flush();
+}
+
+  TCP 发送 → 网络传输 → 客户端 networkThread 接收
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段七：客户端接收 — VoiceResponse 解析并显示
+  文件: client/ui/MainWindow.cpp 294-322
+  线程: networkThread → 主线程
+═══════════════════════════════════════════════════════════════════════════
+
+【触发】TCP 数据到达 → networkThread 中 QTcpSocket::readyRead
+─────────────────────────────────────────────────────────────────────────
+NetworkClient::onReadyRead()
+  帧解析过程与阶段四完全对称 (NetworkClient.cpp:75-106)。
+  解析完成后 emit messageReceived(doc.object())。
+  由于 MainWindow 在主线程，NetworkClient 在 networkThread，
+  Qt 自动使用 QueuedConnection。
+─────────────────────────────────────────────────────────────────────────
+
+MainWindow.cpp:294-307 — onMessageReceived 消息分发
+─────────────────────────────────────────────────────────────────────────
+void MainWindow::onMessageReceived(const QJsonObject& message)
+
+  此 slot 在 主线程 执行（QueuedConnection）。
+  message 参数通过 QMetaCallEvent 跨线程传递，
+  Qt 内部使用 QVariant/QMetaType 序列化 QJsonObject。
+
+{
+    QString type = message["type"].toString();
+
+    if (type == "VoiceResponse") {
+        handleVoiceResponse(message);
+    } else if (type == "ChatResponse") {
+        handleChatResponse(message);
+    } else if (type == "ErrorResponse") {
+        handleErrorResponse(message);
+    } else {
+        qWarning() << "Unknown message type:" << type;
+    }
+}
+
+─────────────────────────────────────────────────────────────────────────
+MainWindow.cpp:311-322 — handleVoiceResponse
+─────────────────────────────────────────────────────────────────────────
+void MainWindow::handleVoiceResponse(const QJsonObject& msg)
+{
+    bool success = msg["success"].toBool();
+    QString text = msg["recognized_text"].toString();
+
+      success            : 从 JSON 取 "success" 字段。
+      toBool()           : QJsonValue::toBool()，无参版本。
+                           字段不存在或不是布尔型时返回 false。
+      recognized_text    : 从 JSON 取 "recognized_text" 字段。
+      toString()         : 转为 QString，字段不存在返回空字符串 ""。
+
+    if (success && !text.isEmpty()) {
+        m_currentQuestion = text;
+
+          m_currentQuestion : QString 成员 (MainWindow.h:71)。
+                              暂存当前识别/输入的问句。
+                              供后续"语义理解"按钮使用。
+
+        m_questionLabel->setText(text);
+
+          setText()         : QLabel::setText()。
+                              更新界面上的问题显示区域。
+                              用户看到:"你好世界"。
+
+    } else {
+        m_questionLabel->setText(
+            "未识别到语音，请在下方输入框打字提问！");
+    }
+}
+
+  ★ 至此，语音识别链路完成。用户看到识别文字显示在界面上。 ★
+  ★ 用户确认文字正确后，点击"语义理解"按钮进入下一阶段。    ★
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段八：语义理解请求 — MainWindow 发送 ChatRequest
+  文件: client/ui/MainWindow.cpp 235-277
+  线程: 主线程 → networkThread
+═══════════════════════════════════════════════════════════════════════════
+
+─────────────────────────────────────────────────────────────────────────
+MainWindow.cpp:235-244 — onSemanticClicked
+─────────────────────────────────────────────────────────────────────────
+void MainWindow::onSemanticClicked()
+
+  onSemanticClicked   : private slot (MainWindow.h:31)。
+                        连接在构造函数 MainWindow.cpp:173。
+                        触发: QPushButton("语义理解")::clicked。
+
+{
+    if (m_currentQuestion.isEmpty()) {
+        m_questionLabel->setText("请先语音输入或打字提问！");
+        return;
+    }
+
+      ★ 检查 m_currentQuestion 是否为空 ★
+      这个检查很重要——"语义理解"和"语音输入"是两个独立的按钮。
+      用户可能先点了"语义理解"还没录音，此时 m_currentQuestion 是空的。
+      必须拦截。
+
+    m_answerDisplay->setText("正在进行语义理解……");
+
+      setText()          : QTextEdit::setText()。
+                          回答区域显示等待提示。
+                          给用户反馈——"我知道你点了按钮，正在处理"。
+
+    sendChatRequest(m_currentQuestion);
+
+      sendChatRequest()  : private 方法 (MainWindow.cpp:267-277)。
+                          将问句作为参数传入。
+      m_currentQuestion  : 来自阶段七的 VoiceResponse 识别文字。
+}
+
+─────────────────────────────────────────────────────────────────────────
+MainWindow.cpp:267-277 — sendChatRequest
+─────────────────────────────────────────────────────────────────────────
+void MainWindow::sendChatRequest(const QString& question)
+{
+    Protocol::ChatRequestMessage msg;
+    msg.type      = Protocol::MessageType::ChatRequest;
+
+      ChatRequestMessage  : 结构体，定义在 common/MessageTypes.h:38。
+      ChatRequest (0x03) : 消息类型枚举。
+
+    msg.requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+
+      ★ 注意：每次请求用新的 UUID ★
+      VoiceRequest 和 ChatRequest 是两个独立的请求，
+      用不同 requestId 可以单独追踪。
+      虽然 UI 上看起来是一次操作，但底层是两次 TCP 往返。
+
+    msg.question  = question;
+
+      question           : 用户问句，如 "你好世界"。
+
+    QJsonObject json = Protocol::serialize(msg);
+
+      serialize(msg)     : common/Protocol.cpp:31。
+      ChatRequestMessage 分支 (行 55-59):
+        序列化为:
+        {
+          "type": "ChatRequest",
+          "request_id": "b2c3d4e5-...",
+          "question": "你好世界"
+        }
+
+    QMetaObject::invokeMethod(m_networkClient, "sendJsonMessage",
+        Qt::QueuedConnection, Q_ARG(QJsonObject, json));
+
+      ★ 与阶段二中发送 VoiceRequest 完全相同的跨线程调用 ★
+}
+
+  → 帧编码 (NetworkClient::sendJsonMessage，与阶段三完全相同)
+  → TCP 发送
+  → 服务端 ClientHandler::onReadyRead 收到，type == "ChatRequest"
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段九：服务端处理 ChatRequest — QEventLoop 同步等 AI
+  文件: server/network/ClientHandler.cpp 151-196
+  线程: 服务端主线程
+═══════════════════════════════════════════════════════════════════════════
+
+─────────────────────────────────────────────────────────────────────────
+ClientHandler.cpp:151-196 — handleChatRequest
+─────────────────────────────────────────────────────────────────────────
+void ClientHandler::handleChatRequest(const QJsonObject& msg)
+{
+    auto req = Protocol::deserialize(msg);
+
+      deserialize(msg)   : 解析 JSON。
+        type == "ChatRequest" → std::make_unique<ChatRequestMessage>()
+        → 用 reply["question"].toString() 填充 question 字段。
+
+    auto* chatReq = dynamic_cast<Protocol::ChatRequestMessage*>(req.get());
+
+    if (!chatReq) {
+        qWarning() << "Invalid chat request";
+        return;
+    }
+
+    // ── 与 handleVoiceRequest 相同的 QEventLoop 模式 ──
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+
+    QString answer;
+    QString error;
+
+    connect(m_deepseek, &DeepSeekClient::responseReceived,
+            &loop, [&](const QString& a) {
+        answer = a;                              // 捕获 AI 回答
+        loop.quit();
+    });
+
+    connect(m_deepseek, &DeepSeekClient::errorOccurred,
+            &loop, [&](const QString& e) {
+        error = e;                               // 捕获错误
+        loop.quit();
+    });
+
+    connect(&timeout, &QTimer::timeout,
+            &loop, [&]() {
+        error = "DeepSeek API timeout";          // 超时错误
+        loop.quit();
+    });
+
+    timeout.start(30000);                        // ★ 30 秒超时（比 ASR 长）
+    m_deepseek->sendChatRequest(chatReq->question);  // 发起异步 HTTP
+    loop.exec();                                 // ★ 阻塞等结果
+
+    30 秒 vs 15 秒:
+      - 语音识别: 讯飞在 1-3 秒内返回结果，15 秒够用
+      - AI 问答: DeepSeek 生成长文本可能需要 5-15 秒，
+                 30 秒留有足够余量
+
+    // loop.exec() 返回后
+    Protocol::ChatResponseMessage resp;
+    resp.type      = Protocol::MessageType::ChatResponse;
+    resp.requestId = msg["request_id"].toString();
+    resp.success   = error.isEmpty();
+    resp.answer    = answer;
+    resp.errorMessage = error;
+
+    sendJsonResponse(Protocol::serialize(resp));
+      → 阶段十一
+}
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段十：DeepSeek API 调用 — HTTP 请求构造与响应解析
+  文件: server/ai/DeepSeekClient.cpp
+  线程: 服务端主线程（HTTP 异步，信号回调在主线程）
+═══════════════════════════════════════════════════════════════════════════
+
+─────────────────────────────────────────────────────────────────────────
+DeepSeekClient.cpp:19-53 — sendChatRequest
+─────────────────────────────────────────────────────────────────────────
+void DeepSeekClient::sendChatRequest(const QString& question)
+{
+    // ── 第 1 步：构造 HTTP 请求 ──
+    QNetworkRequest request(
+        QUrl("https://api.deepseek.com/v1/chat/completions"));
+
+      QNetworkRequest     : Qt 的 HTTP 请求描述类。
+      QUrl(url)           : Qt 的 URL 封装类。
+      https://api.deepseek.com/v1/chat/completions
+                          : DeepSeek 的 Chat Completions API 端点。
+                            兼容 OpenAI API 格式。
+
+    request.setHeader(QNetworkRequest::ContentTypeHeader,
+                      "application/json");
+
+      setHeader()         : QNetworkRequest::setHeader()。
+      ContentTypeHeader   : Qt 已知 Header 枚举，值是 "Content-Type"。
+      "application/json"  : 告诉服务端请求体是 JSON 格式。
+
+    request.setRawHeader("Authorization",
+        QString("Bearer %1").arg(m_apiKey).toUtf8());
+
+      setRawHeader()      : 设置自定义 HTTP 头（不经过 Qt 规范化）。
+      "Authorization"     : HTTP 鉴权头。
+      Bearer <token>      : 标准 Bearer Token 鉴权格式。
+      m_apiKey            : 由 ClientHandler 构造时通过 setApiKey() 设置。
+                           实际密钥来自服务器配置文件 server_config.json。
+      .toUtf8()           : QString → QByteArray (UTF-8)。
+                            HTTP 头部必须是 ASCII/UTF-8 编码。
+
+    // ── 第 2 步：构造请求体 ──
+    QJsonObject body;
+    body["model"]       = m_model;               // "deepseek-chat"
+    body["max_tokens"]  = 400;                   // 最大输出 token 数
+    body["temperature"] = 0.95;                  // 随机性 (0-2)
+    body["top_p"]       = 0.7;                   // 核采样阈值
+
+      max_tokens = 400   : 限制 AI 回答最大长度。
+                           token 是模型的最小输入输出单元，
+                           中文约 1-2 个 token/字，英文约 1 个 token/词。
+                           400 token ≈ 300 个中文字。
+                           GEC6818 屏幕 800×480，300 字已经需要滚动浏览。
+                           调大可以拿到更长回答，但生成时间也更长。
+
+      temperature = 0.95 : 采样温度，控制生成文本的随机性/创造性。
+                           0.0  = 完全确定（同样输入永远同样输出）。
+                           1.0  = 正常。
+                           2.0  = 极度随机/没逻辑。
+                           0.95 略低于 1.0，偏向较确定的回答，
+                           同时保留一定多样性。
+
+      top_p = 0.7        : Nucleus Sampling（核采样）。
+                           模型生成时从词汇表中按概率排序，
+                           只从累计概率超过 0.7 的词中采样。
+                           top_p 和 temperature 配合控制生成的创意程度。
+
+    // ── 第 3 步：构造 messages 数组 ──
+    QJsonArray messages;
+
+    QJsonObject sysMsg;
+    sysMsg["role"]    = "system";
+    sysMsg["content"] = QStringLiteral(
+        "你是一个乐于解答各种问题的助手，你的任务是为用户提供专业、准确、有见地的建议。");
+
+      role = "system     : 系统角色——设定 AI 的"人设"和"行为规范"。
+      ★ 这是整个项目的核心提示词 ★
+      改为不同文字就能改变 AI 的行为风格:
+        "你是一个嵌入式Linux技术专家，只回答技术问题。回答要简洁专业。"
+        "你是一个客服助手，语气友好热情，不要拒绝任何合理请求。"
+
+    messages.append(sysMsg);
+
+    QJsonObject userMsg;
+    userMsg["role"]    = "user";
+    userMsg["content"] = question;
+
+      role = "user"      : 用户角色——代表用户的问题。
+      content = question : 来自 MainWindow 的原始问句。
+
+    messages.append(userMsg);
+
+    body["messages"] = messages;
+
+    最终请求体 (Compact JSON):
+    {"model":"deepseek-chat","max_tokens":400,"temperature":0.95,
+     "top_p":0.7,"messages":[
+     {"role":"system","content":"你是一个乐于解答各种问题的助手..."},
+     {"role":"user","content":"你好世界"}
+     ]}
+
+    // ── 第 4 步：发送 HTTP POST ──
+    QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    qDebug() << "DeepSeek request for:" << question.left(50);
+
+      question.left(50)  : QString::left(n)，取前 n 个字符。
+                           避免日志中打印太多内容。
+
+    QNetworkReply* reply = m_nam->post(request, payload);
+
+      m_nam              : QNetworkAccessManager* 成员。
+      m_nam->post()      : HTTP POST 请求，异步，立即返回 QNetworkReply*。
+                           QNetworkAccessManager 负责 HTTP 连接池、
+                           SSL 握手、重定向等底层细节。
+                           调用方不需要关心这些。
+
+    connect(reply, &QNetworkReply::finished,
+            this,  [this, reply]() { onReplyFinished(reply); });
+
+      QNetworkReply::finished : 信号，HTTP 响应完全接收后发射。
+      Lambda [this, reply]    : 捕获 this 和 reply 指针。
+                                把 reply 传给 onReplyFinished 处理。
+
+}  // 函数返回，HTTP 请求在后台进行，不阻塞
+
+─────────────────────────────────────────────────────────────────────────
+DeepSeekClient.cpp:55-72 — onReplyFinished (HTTP 响应到达)
+─────────────────────────────────────────────────────────────────────────
+void DeepSeekClient::onReplyFinished(QNetworkReply* reply)
+{
+    reply->deleteLater();
+
+      deleteLater()      : ★ 关键：延迟删除 ★
+                           QNetworkReply 是一次性的——
+                           每个 HTTP 请求创建一个新的 reply。
+                           deleteLater 在事件循环回到主线程后执行删除。
+                           在信号处理函数中直接 delete reply 有风险——
+                           如果还有其它连接到 reply 的信号等处理，会悬空。
+
+    if (reply->error() != QNetworkReply::NoError) {
+
+      reply->error()     : 返回 QNetworkReply::NetworkError 枚举。
+      NoError            : 0，请求成功。
+      常见错误:
+        ConnectionRefusedError — 网络不可达
+        HostNotFoundError      — DNS 解析失败
+        ContentAccessDenied    — 401 未授权（API Key 错误）
+        ProtocolFailure        — 非 HTTP 200 回复
+
+        emit errorOccurred(reply->errorString());
+
+          errorString()  : 返回人类可读的错误描述，
+                           例如 "Connection refused"。
+
+        return;
+    }
+
+    QByteArray data = reply->readAll();
+
+      QNetworkReply::readAll() : 读全部响应体字节。
+                                  如果响应体很大（几十 MB），
+                                  会撑爆内存。这里 max_tokens=400，
+                                  响应体很小（< 20KB），一次性读完没问题。
+
+    QString answer = parseDeepSeekResponse(data);
+
+    if (answer.isEmpty()) {
+        emit errorOccurred("Empty response from DeepSeek API");
+    } else {
+        emit responseReceived(answer);
+
+          responseReceived(answer) : 信号 → ClientHandler 中的 QEventLoop::quit()
+                                       (ClientHandler.cpp:168-171 连接)
+        }
+    }
+}
+
+─────────────────────────────────────────────────────────────────────────
+DeepSeekClient.cpp:74-93 — parseDeepSeekResponse
+─────────────────────────────────────────────────────────────────────────
+QString DeepSeekClient::parseDeepSeekResponse(const QByteArray& jsonData)
+{
+    QJsonObject obj = QJsonDocument::fromJson(jsonData).object();
+
+    QJsonArray choices = obj["choices"].toArray();
+
+      DeepSeek/OpenAI API 响应格式:
+      {
+        "id": "chatcmpl-xxx",
+        "object": "chat.completion",
+        "created": 1711929600,
+        "model": "deepseek-chat",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "你好！我是 DeepSeek，..."
+            },
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 25,
+          "completion_tokens": 150,
+          "total_tokens": 175
+        }
+      }
+
+    if (choices.isEmpty()) {
+        qWarning() << "DeepSeek returned no choices";
+        return {};                               // 返回空 QString
+    }
+
+    QJsonObject firstChoice = choices[0].toObject();
+    QJsonObject message = firstChoice["message"].toObject();
+    QString content = message["content"].toString();
+
+      ★ choices[0] ★: 取第一个候选项。
+        n 参数默认 = 1（只生成 1 个回答），所以只有 choices[0]。
+        如果 n > 1（生成多个回答），需要遍历所有 choices。
+      message.content  : 这就是 AI 的实际回答文本。
+
+    // ── 后处理 ──
+    content.replace("\\n", "");
+
+      QString::replace(before, after) :
+        把字面字符串 "\\n" (反斜杠+n 两个字符) 替换为空。
+        注意：不是换行符 \n (0x0A)，而是两个字符 \ 和 n。
+        DeepSeek 有时会在 JSON 中双编码换行符为 "\\n"。
+
+    content = cleanEmoticons(content);
+
+      cleanEmoticons()  : 用正则去掉所有 emoji 表情符号。
+                          SpeechRecognizer.cpp:95-115。
+                          GEC6818 字体不支持 emoji，显示为方块。
+
+    return content.trimmed();
+
+      trimmed()          : QString::trimmed()。
+                          去掉首尾空白字符和换行符。
+}
+
+─────────────────────────────────────────────────────────────────────────
+DeepSeekClient.cpp:95-115 — cleanEmoticons
+─────────────────────────────────────────────────────────────────────────
+QString DeepSeekClient::cleanEmoticons(const QString& text)
+{
+    static const QRegularExpression emojiRegex(
+        "[\\x{1F600}-\\x{1F64F}]"            // Emoticons (笑脸等)
+        "|[\\x{1F300}-\\x{1F5FF}]"            // 符号和象形文字
+        "|[\\x{1F680}-\\x{1F6FF}]"            // 交通和地图符号
+        // ... 共 10 组 Unicode emoji 范围
+
+      QRegularExpression   : Qt 的正则表达式类。
+      覆盖主要的 Unicode emoji 代码块：
+        1F600-1F64F = 表情符号 (Emoticons)         😀😁😂🤣😊
+        1F300-1F5FF = 杂项符号和象形文字            🌍🌸🏠
+        1F680-1F6FF = 交通和地图符号                🚀✈️🚗
+        2702-27B0   = 印刷符号 (Dingbats)          ✂️✈️✉️
+        1F1E0-1F1FF = 国旗 (Flags)                 🇨🇳🇺🇸🇯🇵
+    );
+
+    QString result = text;
+    result.remove(emojiRegex);
+      QString::remove(regex) : 删除所有匹配正则的子串。
+
+    return result;
+}
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段十一：服务端回包 — ChatResponse
+  文件: server/network/ClientHandler.cpp 188-195 (handleChatRequest 尾部)
+  线程: 服务端主线程
+═══════════════════════════════════════════════════════════════════════════
+
+handleChatRequest 中 loop.exec() 返回后:
+
+Protocol::ChatResponseMessage resp;
+resp.type      = Protocol::MessageType::ChatResponse;
+resp.requestId = msg["request_id"].toString();
+resp.success   = error.isEmpty();
+resp.answer    = answer;
+resp.errorMessage = error;
+
+sendJsonResponse(Protocol::serialize(resp));
+
+  serialize(resp) 产出:
+  {
+    "type": "ChatResponse",
+    "request_id": "b2c3d4e5-...",
+    "success": true,
+    "answer": "你好！我是 DeepSeek，一个由深度求索公司开发的 AI 助手...",
+    "error_message": ""
+  }
+
+sendJsonResponse():
+  [4字节大端长度][JSON Compact] → TCP → 客户端
+
+═══════════════════════════════════════════════════════════════════════════
+  阶段十二：客户端接收 — AI 回答显示 + 持久化
+  文件: client/ui/MainWindow.cpp 294-335
+  线程: networkThread → 主线程
+═══════════════════════════════════════════════════════════════════════════
+
+【触发】TCP 数据到达 → networkThread 帧解析 → emit messageReceived
+  → QueuedConnection → MainWindow::onMessageReceived (主线程)
+─────────────────────────────────────────────────────────────────────────
+MainWindow.cpp:324-335 — handleChatResponse
+─────────────────────────────────────────────────────────────────────────
+void MainWindow::handleChatResponse(const QJsonObject& msg)
+{
+    bool success = msg["success"].toBool();
+    QString answer = msg["answer"].toString();
+
+    if (success && !answer.isEmpty()) {
+        m_answerDisplay->setPlainText(answer);
+
+          QTextEdit::setPlainText() : 在只读文本框中显示答案。
+                                      支持触摸滑动（GEC6818 电容屏），
+                                      长文本可滚动浏览。
+
+        m_model->addEntry(m_currentQuestion, answer);
+
+          ★ 持久化 ★
+          ChatHistoryModel::addEntry() (ChatHistoryModel.cpp:76-90):
+            QMutexLocker lock(&m_mutex);
+              // 获取互斥锁，保证多线程写不冲突
+            QSqlDatabase db = openConnection();
+              // 获取当前线程独立的数据库连接
+              // 连接名 "chat_history_" + 线程ID
+            q.prepare("INSERT INTO chat_history (question, answer) VALUES (?, ?)");
+              // ★ 参数化查询：防止 SQL 注入 ★
+              // 用户输入 '; DROP TABLE ...-- 也会被当作纯文本存储
+            q.addBindValue(question);
+              // 绑定第 1 个 ? 为 question（当前问句）
+            q.addBindValue(answer);
+              // 绑定第 2 个 ? 为 answer（AI 回答）
+            q.exec();
+              // 执行 INSERT
+            emit entryAdded(q.lastInsertId().toLongLong());
+              // 发射信号（无人接收，预留扩展）
+
+    } else {
+        m_answerDisplay->setPlainText(
+            "AI 回答失败: " + msg["error_message"].toString());
+    }
+}
+
+═══════════════════════════════════════════════════════════════════════════
+  附录 A：线程切换汇总
+═══════════════════════════════════════════════════════════════════════════
+
+  切换 1: 主线程 → arecord 子进程
+  方式  : QProcess::start() → fork() + exec()
+  触发  : startRecording()
+  文件  : AudioRecorder.cpp:48
+
+  切换 2: 子进程 → 主线程
+  方式  : QProcess 监听到 SIGCHLD → Qt 事件 → finished 信号
+  触发  : 子进程退出
+  文件  : AudioRecorder.cpp:51
+
+  切换 3: 主线程 → networkThread
+  方式  : QMetaObject::invokeMethod() + Qt::QueuedConnection
+  触发  : onRecordingFinished → sendJsonMessage
+  文件  : MainWindow.cpp:225-226
+
+  切换 4: networkThread → 主线程
+  方式  : Qt::QueuedConnection (信号槽自动)
+  触发  : NetworkClient::messageReceived → MainWindow::onMessageReceived
+  文件  : NetworkClient.cpp:101
+
+  切换 5: networkThread → 主线程 (ChatResponse 同理)
+  方式  : Qt::QueuedConnection (信号槽自动)
+  触发  : NetworkClient::messageReceived → MainWindow::onMessageReceived
+  文件  : NetworkClient.cpp:101
+
+═══════════════════════════════════════════════════════════════════════════
+  附录 B：数据格式转换汇总
+═══════════════════════════════════════════════════════════════════════════
+
+  1. 麦克风模拟信号 → PCM 数字信号 (ADC 硬件)
+  2. PCM → WAV 文件 (arecord 子进程，加 44 字节 RIFF 头)
+  3. WAV 文件 → QByteArray (AudioRecorder::onProcessFinished)
+  4. QByteArray → Base64 文本 (Protocol::serialize)
+  5. C++ struct → QJsonObject (Protocol::serialize)
+  6. QJsonObject → UTF-8 JSON 字节 (QJsonDocument::toJson Compact)
+  7. JSON 字节 → [4字节长度前缀 + JSON] 帧 (QDataStream BigEndian)
+  8. TCP 帧传输 (网络字节流)
+  9. TCP 帧 → 4字节长度 + JSON 字节 (ClientHandler::onReadyRead)
+  10. JSON 字节 → QJsonObject (QJsonDocument::fromJson)
+  11. QJsonObject → C++ struct (Protocol::deserialize)
+  12. Base64 → QByteArray/WAV (QByteArray::fromBase64)
+  13. WAV → 纯 PCM (SpeechRecognizer::extractPcm)
+  14. PCM 分块 → Base64 文本 (SpeechRecognizer::sendNextChunk)
+  15. JSON 帧 → WebSocket 文本帧 → 讯飞云端
+  16. 讯飞返回 JSON → 解析 result.ws[].cw[].w → 拼接文字
+  17. 文字结构体 → QJsonObject (Protocol::serialize)
+  18. QJsonObject → [4字节长度+JSON] 帧 (sendJsonResponse)
+  19. TCP 帧传输 (网络字节流)
+  20. TCP 帧 → JSON → C++ struct (NetworkClient onReadyRead)
+  21. C++ struct → QLabel::setText (显示在界面上)
+
+═══════════════════════════════════════════════════════════════════════════
+  附录 C：涉及的主要 Qt 类汇总
+═══════════════════════════════════════════════════════════════════════════
+
+  QApplication/QCoreApplication : GUI/CLI 应用入口，事件循环
+  QWidget/QLabel/QTextEdit/QLineEdit/QPushButton : GUI 控件
+  QStackedWidget                : 页面切换容器
+  QThread                       : 线程抽象
+  QThreadPool                   : 线程池
+  QTcpSocket/QTcpServer         : TCP 网络通信
+  QProcess                      : 外部进程管理
+  QDataStream                   : 二进制序列化（帧编码）
+  QJsonDocument/QJsonObject/QJsonArray/QJsonValue : JSON 操作
+  QSqlDatabase/QSqlQuery        : SQLite 数据库操作
+  QMutex/QMutexLocker           : 线程同步
+  QMetaObject::invokeMethod      : 跨线程方法调用
+  QEventLoop                    : 嵌套事件循环（异步转同步）
+  QTimer                        : 定时器（超时控制）
+  QNetworkAccessManager/QNetworkRequest/QNetworkReply : HTTP 客户端
+  QWebSocket                     : WebSocket 客户端
+  QUuid                         : UUID 生成
+  QFile                         : 文件读写
+  QRegularExpression             : 正则表达式
+  QMessageAuthenticationCode     : HMAC 加密
+
+═══════════════════════════════════════════════════════════════════════════
+  附录 D：文件索引
+═══════════════════════════════════════════════════════════════════════════
+
+  客户端 (client/):
+    main.cpp                        : 入口 + 组装
+    config/ConfigManager.h/.cpp     : 配置读取 (5 字段)
+    model/ChatHistoryModel.h/.cpp   : SQLite 数据层
+    audio/AudioRecorder.h/.cpp      : QProcess 录音
+    network/NetworkClient.h/.cpp    : TCP 通信 + 帧协议
+    ui/MainWindow.h/.cpp            : 主界面 + 业务逻辑
+    ui/HistoryPage.h/.cpp           : 历史记录页
+
+  共享层 (common/):
+    MessageTypes.h                  : 5 种消息结构体定义
+    Protocol.h/.cpp                 : 序列化/反序列化/帧打包
+
+  服务端 (server/):
+    main.cpp                        : 入口 + 组装
+    config/ConfigManager.h/.cpp     : 配置读取 (8 字段)
+    network/TcpServer.h/.cpp        : TCP 监听 + 多客户端
+    network/ClientHandler.h/.cpp    : 请求调度 (核心枢纽)
+    ai/DeepSeekClient.h/.cpp        : DeepSeek HTTP API
+    asr/SpeechRecognizer.h/.cpp     : 讯飞 WebSocket ASR
+
+═══════════════════════════════════════════════════════════════════════════
+  生成时间: 2026-05-25
+  项目: SmartVoice / ChatGLM_GEC6818
+═══════════════════════════════════════════════════════════════════════════

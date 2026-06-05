@@ -1,0 +1,13 @@
+{
+    "server": {
+        "host": "192.168.46.103",
+        "port": 1234
+    },
+    "audio": {
+        "record_duration_ms": 3000,
+        "sample_rate": 16000
+    },
+    "database": {
+        "path": "chat_history.db"
+    }
+}
